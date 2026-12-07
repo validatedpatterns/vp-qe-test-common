@@ -33,7 +33,7 @@ def get_missing_projects(
     for project in projects:
         # Check for missing project
         try:
-            namespaces = Namespace.get(dyn_client=openshift_dyn_client, name=project)
+            namespaces = Namespace.get(client=openshift_dyn_client, name=project)
             next(namespaces)
         except NotFoundError:
             missing_projects.append(project)
@@ -46,11 +46,55 @@ def is_project_empty(openshift_dyn_client: DynamicClient, project: str) -> bool:
     """
     Check for absence of pods in a project
     """
-    pods = Pod.get(dyn_client=openshift_dyn_client, namespace=project)
+    pods = Pod.get(client=openshift_dyn_client, namespace=project)
 
     first_pod = next(pods, None)
     if first_pod is None:
         return True
+    return False
+
+
+def _owner_attr(owner, key, default=None):
+    if isinstance(owner, dict):
+        return owner.get(key, default)
+    return getattr(owner, key, default)
+
+
+def _job_succeeded(
+    openshift_dyn_client: DynamicClient, namespace: str, job_name: str
+) -> bool:
+    """Return True if the Job has at least one successful completion."""
+    try:
+        job_api = openshift_dyn_client.resources.get(api_version="batch/v1", kind="Job")
+        job = job_api.get(name=job_name, namespace=namespace)
+    except Exception:
+        return False
+
+    status = job.status or {}
+    if (status.get("succeeded") or 0) >= 1:
+        return True
+
+    for condition in status.get("conditions") or []:
+        if condition.get("type") == "Complete" and condition.get("status") == "True":
+            return True
+    return False
+
+
+def _owned_by_succeeded_job(openshift_dyn_client: DynamicClient, pod) -> bool:
+    """
+    Ignore failed attempt pods for Jobs that eventually succeeded.
+
+    Job backoff leaves Error pods around after a later retry Completes; those
+    are not a steady-state failure.
+    """
+    owners = pod.instance.metadata.ownerReferences or []
+    namespace = pod.instance.metadata.namespace
+    for owner in owners:
+        if _owner_attr(owner, "kind") != "Job":
+            continue
+        job_name = _owner_attr(owner, "name")
+        if job_name and _job_succeeded(openshift_dyn_client, namespace, job_name):
+            return True
     return False
 
 
@@ -66,10 +110,13 @@ def assert_pod_status(
             empty_projects.append(project)
             continue
 
-        pods = Pod.get(dyn_client=openshift_dyn_client, namespace=project)
+        pods = Pod.get(client=openshift_dyn_client, namespace=project)
 
         for pod in pods:
             if any(name in pod.instance.metadata.name for name in skip_check):
+                continue
+            # Job retries leave prior Error pods after a successful completion.
+            if _owned_by_succeeded_job(openshift_dyn_client, pod):
                 continue
             # Check if any of the containers are waiting (incl. CrashLoopBackOff, ImagePullBackOff) or completed with errored
             if any(
@@ -143,7 +190,7 @@ def assert_managed_clusters(
     not_joined_clusters = []
     for clustergroup in managed_cluster_clustergroups:
         clusters = ManagedCluster.get(
-            dyn_client=openshift_dyn_client,
+            client=openshift_dyn_client,
             label_selector=f"clusterGroup={clustergroup}",
         )
 
@@ -171,13 +218,13 @@ def validate_pipelineruns(
 
     # FAIL here if no pipelines are found
     try:
-        pipelines = Pipeline.get(dyn_client=openshift_dyn_client, namespace=project)
+        pipelines = Pipeline.get(client=openshift_dyn_client, namespace=project)
         next(pipelines)
     except StopIteration:
         err_msg = "No pipelines were found"
         return False, err_msg
 
-    for pipeline in Pipeline.get(dyn_client=openshift_dyn_client, namespace=project):
+    for pipeline in Pipeline.get(client=openshift_dyn_client, namespace=project):
         for expected_pipeline in expected_pipelines:
             match = expected_pipeline + "$"
             if re.match(match, pipeline.instance.metadata.name):
@@ -198,7 +245,7 @@ def validate_pipelineruns(
     # FAIL here if no pipelineruns are found
     try:
         pipelineruns = PipelineRun.get(
-            dyn_client=openshift_dyn_client, namespace=project
+            client=openshift_dyn_client, namespace=project
         )
         next(pipelineruns)
     except StopIteration:
@@ -207,7 +254,7 @@ def validate_pipelineruns(
 
     while time.time() < timeout:
         for pipelinerun in PipelineRun.get(
-            dyn_client=openshift_dyn_client, namespace=project
+            client=openshift_dyn_client, namespace=project
         ):
             for expected_pipelinerun in expected_pipelineruns:
                 if re.search(expected_pipelinerun, pipelinerun.instance.metadata.name):
@@ -235,7 +282,7 @@ def validate_pipelineruns(
 
     while time.time() < timeout:
         for pipelinerun in PipelineRun.get(
-            dyn_client=openshift_dyn_client, namespace=project
+            client=openshift_dyn_client, namespace=project
         ):
             if pipelinerun.instance.status.conditions[0].reason == "Succeeded":
                 if pipelinerun.instance.metadata.name not in passed_pipelineruns:
@@ -273,14 +320,14 @@ def validate_pipelineruns(
 
         # FAIL here if no task runs are found
         try:
-            taskruns = TaskRun.get(dyn_client=openshift_dyn_client, namespace=project)
+            taskruns = TaskRun.get(client=openshift_dyn_client, namespace=project)
             next(taskruns)
         except StopIteration:
             err_msg = "No task runs were found"
             logger.error(f"FAIL: {err_msg}")
             assert False, err_msg
 
-        for taskrun in TaskRun.get(dyn_client=openshift_dyn_client, namespace=project):
+        for taskrun in TaskRun.get(client=openshift_dyn_client, namespace=project):
             if taskrun.instance.status.conditions[0].status == "False":
                 reason = taskrun.instance.status.conditions[0].reason
                 logger.info(

@@ -28,7 +28,7 @@ def assert_subscription_status(
         for namespace in expected_subs[subscription]:
             try:
                 subs = Subscription.get(
-                    dyn_client=openshift_dyn_client,
+                    client=openshift_dyn_client,
                     name=subscription,
                     namespace=namespace,
                 )
