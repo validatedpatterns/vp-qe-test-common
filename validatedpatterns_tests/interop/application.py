@@ -37,7 +37,7 @@ def get_route_url(
     try:
         route = next(
             Route.get(
-                dyn_client=openshift_dyn_client,
+                client=openshift_dyn_client,
                 namespace=namespace,
                 name=name,
             )
@@ -55,7 +55,7 @@ def assert_argocd_applications(openshift_dyn_client, projects):
 
     for project in projects:
         for app in ArgoCD.get(
-            dyn_client=openshift_dyn_client,
+            client=openshift_dyn_client,
             namespace=project,
         ):
             app_name = app.instance.metadata.name
